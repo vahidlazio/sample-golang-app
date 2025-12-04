@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -12,6 +13,9 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"github.com/gin-gonic/gin"
+	o "github.com/open-feature/go-sdk/openfeature"
+	c "github.com/spotify/confidence-sdk-go/pkg/confidence"
+	p "github.com/spotify/confidence-sdk-go/pkg/provider"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,9 +27,10 @@ import (
 )
 
 var (
-	serviceName  = os.Getenv("SERVICE_NAME")
-	collectorURL = os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-	insecure     = os.Getenv("INSECURE_MODE")
+	serviceName          = os.Getenv("SERVICE_NAME")
+	collectorURL         = os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	insecure             = os.Getenv("INSECURE_MODE")
+	confidenceClientSecret = os.Getenv("CONFIDENCE_CLIENT_SECRET")
 )
 
 func initTracer() func(context.Context) error {
@@ -70,6 +75,22 @@ func initTracer() func(context.Context) error {
 	return exporter.Shutdown
 }
 
+func initConfidence() *o.Client {
+	if confidenceClientSecret == "" {
+		log.Println("Warning: CONFIDENCE_CLIENT_SECRET not set, using placeholder")
+		confidenceClientSecret = "placeholder-secret"
+	}
+
+	confidenceSdk := c.NewConfidenceBuilder().SetAPIConfig(*c.NewAPIConfig(confidenceClientSecret)).Build()
+	confidenceProvider := p.NewFlagProvider(confidenceSdk)
+
+	o.SetProvider(confidenceProvider)
+	client := o.NewClient("sample-golang-app")
+
+	log.Println("Confidence OpenFeature SDK initialized successfully")
+	return client
+}
+
 func main() {
 
 	cleanup := initTracer()
@@ -80,6 +101,37 @@ func main() {
 
 	meter := provider.Meter("sample-golang-app")
 	metrics.GenerateMetrics(meter)
+
+	// Initialize Confidence OpenFeature SDK
+	confidenceClient := initConfidence()
+
+	// Resolve the books-api-features flag
+	ctx := context.Background()
+	evaluationContext := o.NewEvaluationContext("", map[string]interface{}{
+		"service": "books-api",
+		"env":     "production",
+	})
+
+	// Get the entire flag object to inspect all properties
+	flagValue, err := confidenceClient.ObjectValue(ctx, "books-api-features", map[string]interface{}{}, evaluationContext)
+	if err != nil {
+		log.Printf("Error resolving flag 'books-api-features': %v", err)
+	} else {
+		fmt.Printf("\n=== Confidence Feature Flag Resolution ===\n")
+		fmt.Printf("Flag: books-api-features\n")
+		fmt.Printf("Resolved Value: %+v\n", flagValue)
+		fmt.Printf("=========================================\n\n")
+	}
+
+	// Resolve individual properties from the flag
+	enableTracing, _ := confidenceClient.BooleanValue(ctx, "books-api-features.enable_tracing", true, evaluationContext)
+	maxResults, _ := confidenceClient.FloatValue(ctx, "books-api-features.max_results", 100.0, evaluationContext)
+	enableMetrics, _ := confidenceClient.BooleanValue(ctx, "books-api-features.enable_metrics", true, evaluationContext)
+
+	fmt.Printf("Feature Configuration:\n")
+	fmt.Printf("  - Enable Tracing: %v\n", enableTracing)
+	fmt.Printf("  - Max Results: %.0f\n", maxResults)
+	fmt.Printf("  - Enable Metrics: %v\n\n", enableMetrics)
 
 	r := gin.Default()
 	r.Use(otelgin.Middleware(serviceName))
